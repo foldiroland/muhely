@@ -3,10 +3,35 @@ import cors from 'cors';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import mysql from 'mysql2/promise';
+import multer from 'multer';
+import path from 'path';
+import fs from 'fs';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = 5000;
 const JWT_SECRET = 'szuper_titkos_kulcs_123';
+
+const uploadDir = path.join(__dirname, 'uploads');
+if (!fs.existsSync(uploadDir)) {
+  fs.mkdirSync(uploadDir, { recursive: true });
+}
+
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    cb(null, uploadDir);
+  },
+  filename: (req, file, cb) => {
+    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
+    const ext = path.extname(file.originalname) || '.jpg';
+    cb(null, `doc-${uniqueSuffix}${ext}`);
+  },
+});
+
+const upload = multer({ storage });
 
 const db = await mysql.createPool({
   host: '127.0.0.1',
@@ -17,8 +42,20 @@ const db = await mysql.createPool({
 
 app.use(cors({ origin: 'http://localhost:5173' }));
 app.use(express.json());
+app.use('/uploads', express.static(uploadDir));
 
-// Token ellenőrző middleware védett útvonalakhoz
+// Magyar rendszám formázó és ellenőrző segédfüggvény (ASD-123 vagy AA-BB-123)
+function normalizeHungarianPlate(raw) {
+  const clean = (raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (/^[A-Z]{4}[0-9]{3}$/.test(clean)) {
+    return `${clean.slice(0, 2)}-${clean.slice(2, 4)}-${clean.slice(4, 7)}`;
+  }
+  if (/^[A-Z]{3}[0-9]{3}$/.test(clean)) {
+    return `${clean.slice(0, 3)}-${clean.slice(3, 6)}`;
+  }
+  return null;
+}
+
 const authenticateToken = (req, res, next) => {
   const authHeader = req.headers.authorization;
   if (!authHeader) return res.status(401).json({ message: 'Nincs token!' });
@@ -71,51 +108,118 @@ app.get('/api/profile', authenticateToken, async (req, res) => {
 
 // --- AUTÓK ÉS SZERELÉSEK VÉGPONTOK ---
 
-// Összes autó lekérése (legördülőkhöz)
 app.get('/api/cars', authenticateToken, async (req, res) => {
   const [cars] = await db.query('SELECT * FROM cars ORDER BY license_plate ASC');
   res.json(cars);
 });
 
-// Új autó felvétele
-app.post('/api/cars', authenticateToken, async (req, res) => {
+app.post('/api/cars', authenticateToken, upload.array('documents', 10), async (req, res) => {
   const { license_plate, owner_name, car_model } = req.body;
   try {
-    const formattedPlate = license_plate.toUpperCase().trim();
+    const formattedPlate = normalizeHungarianPlate(license_plate);
+    if (!formattedPlate) {
+      if (req.files) {
+        req.files.forEach((f) => fs.unlinkSync(f.path));
+      }
+      return res.status(400).json({
+        message: 'Érvénytelen magyar rendszám formátum! (Pl. ASD-123 vagy AA-BB-123)',
+      });
+    }
+
     const [existing] = await db.query('SELECT * FROM cars WHERE license_plate = ?', [formattedPlate]);
     if (existing.length > 0) {
+      if (req.files) {
+        req.files.forEach((f) => fs.unlinkSync(f.path));
+      }
       return res.status(400).json({ message: 'Ez a rendszám már szerepel a rendszerben!' });
     }
-    await db.query(
+
+    const [result] = await db.query(
       'INSERT INTO cars (license_plate, owner_name, car_model) VALUES (?, ?, ?)',
       [formattedPlate, owner_name.trim(), car_model.trim()]
     );
-    res.status(201).json({ message: 'Autó sikeresen rögzítve!' });
+    const newCarId = result.insertId;
+
+    if (req.files && req.files.length > 0) {
+      for (const file of req.files) {
+        const relativePath = `/uploads/${file.filename}`;
+        await db.query(
+          'INSERT INTO car_documents (car_id, file_path) VALUES (?, ?)',
+          [newCarId, relativePath]
+        );
+      }
+    }
+
+    res.status(201).json({ message: 'Autó és dokumentumok sikeresen rögzítve!' });
   } catch (err) {
+    console.error(err);
     res.status(500).json({ message: 'Hiba az autó mentésekor!' });
   }
 });
 
-// Összes szerelés lekérése az autó adataival együtt
-app.get('/api/repairs', authenticateToken, async (req, res) => {
-  const [repairs] = await db.query(`
-    SELECT 
-      repairs.id,
-      repairs.repair_type,
-      repairs.notes,
-      repairs.cost,
-      repairs.created_at,
-      cars.license_plate,
-      cars.owner_name,
-      cars.car_model
-    FROM repairs
-    JOIN cars ON repairs.car_id = cars.id
-    ORDER BY repairs.created_at DESC
-  `);
-  res.json(repairs);
+// Utólagos dokumentumok feltöltése meglévő autóhoz
+app.post('/api/cars/:id/documents', authenticateToken, upload.array('documents', 10), async (req, res) => {
+  const carId = req.params.id;
+  try {
+    const [cars] = await db.query('SELECT id FROM cars WHERE id = ?', [carId]);
+    if (cars.length === 0) {
+      if (req.files) {
+        req.files.forEach((f) => fs.unlinkSync(f.path));
+      }
+      return res.status(404).json({ message: 'Az autó nem található!' });
+    }
+
+    if (!req.files || req.files.length === 0) {
+      return res.status(400).json({ message: 'Nem választottál ki egyetlen képet sem!' });
+    }
+
+    for (const file of req.files) {
+      const relativePath = `/uploads/${file.filename}`;
+      await db.query(
+        'INSERT INTO car_documents (car_id, file_path) VALUES (?, ?)',
+        [carId, relativePath]
+      );
+    }
+
+    res.status(201).json({ message: 'Dokumentumok sikeresen hozzáadva!' });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: 'Hiba a dokumentumok mentésekor!' });
+  }
 });
 
-// Új szerelés felvétele meglévő autóhoz
+app.get('/api/repairs', authenticateToken, async (req, res) => {
+  try {
+    const [repairs] = await db.query(`
+      SELECT 
+        repairs.id,
+        cars.id AS car_id,
+        repairs.repair_type,
+        repairs.notes,
+        repairs.cost,
+        repairs.created_at,
+        cars.license_plate,
+        cars.owner_name,
+        cars.car_model
+      FROM cars
+      LEFT JOIN repairs ON repairs.car_id = cars.id
+      ORDER BY COALESCE(repairs.created_at, cars.created_at) DESC
+    `);
+
+    const [docs] = await db.query('SELECT * FROM car_documents');
+
+    const repairsWithDocs = repairs.map((repair) => ({
+      ...repair,
+      documents: docs.filter((doc) => doc.car_id === repair.car_id),
+    }));
+
+    res.json(repairsWithDocs);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: 'Hiba a szerelések lekérésekor!' });
+  }
+});
+
 app.post('/api/repairs', authenticateToken, async (req, res) => {
   const { car_id, repair_type, notes, cost } = req.body;
   try {
